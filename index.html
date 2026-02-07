@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Arbitrage Calculator</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: #0e1117;
+            color: #fafafa;
+            padding: 24px;
+            max-width: 720px;
+            margin: 0 auto;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            gap: 16px;
+        }
+
+        .column-header {
+            font-size: 14px;
+            font-weight: 600;
+            margin-bottom: 8px;
+            color: #fafafa;
+        }
+
+        input[type="text"] {
+            width: 100%;
+            padding: 8px 12px;
+            border: 1px solid #3b3b4f;
+            border-radius: 6px;
+            background-color: #1a1a2e;
+            color: #fafafa;
+            font-size: 14px;
+            outline: none;
+            margin-bottom: 8px;
+        }
+
+        input[type="text"]:focus {
+            border-color: #ff4b4b;
+        }
+
+        input[type="text"]:disabled {
+            background-color: #16161d;
+            color: #888;
+            cursor: not-allowed;
+        }
+
+        input[type="text"]::placeholder {
+            color: #555;
+        }
+
+        .checkbox-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 8px;
+            font-size: 14px;
+        }
+
+        .checkbox-row input[type="checkbox"] {
+            accent-color: #ff4b4b;
+            width: 16px;
+            height: 16px;
+        }
+
+        .result-bar {
+            margin-top: 16px;
+            padding: 8px 14px;
+            border-radius: 6px;
+            font-size: 16px;
+            font-weight: 700;
+            display: inline-block;
+            color: #000;
+        }
+
+        .eur-rate {
+            font-size: 14px;
+            color: #888;
+            margin-top: 4px;
+        }
+
+        .label-small {
+            font-size: 12px;
+            color: #888;
+            margin-bottom: 2px;
+        }
+    </style>
+</head>
+<body>
+
+<div class="grid">
+    <!-- Column 1: Odds -->
+    <div>
+        <div class="column-header">Odds</div>
+        <input type="text" id="odd1" placeholder="1">
+        <input type="text" id="odd2" placeholder="X">
+        <input type="text" id="odd3" placeholder="2">
+        <div class="checkbox-row">
+            <input type="checkbox" id="lay">
+            <label for="lay">Lay</label>
+        </div>
+        <div class="label-small">Back</div>
+        <input type="text" id="back" disabled>
+    </div>
+
+    <!-- Column 2: Bet -->
+    <div>
+        <div class="column-header">Bet</div>
+        <input type="text" id="bet1" placeholder="1">
+        <input type="text" id="bet2" placeholder="X">
+        <input type="text" id="bet3" placeholder="2">
+        <div class="label-small">Stake</div>
+        <input type="text" id="stake" placeholder="Total stake">
+    </div>
+
+    <!-- Column 3: Profit -->
+    <div>
+        <div class="column-header">Profit</div>
+        <input type="text" id="profit1" disabled>
+        <input type="text" id="profit2" disabled>
+        <input type="text" id="profit3" disabled>
+        <div class="eur-rate" id="eurRate">Loading EUR/USD...</div>
+    </div>
+</div>
+
+<div id="resultContainer"></div>
+
+<script>
+    // ── State ──
+    let eurUsd = null;
+    const commission = 0;
+
+    // Track whether we're programmatically updating bet fields
+    // to avoid triggering recalculate_from_bet during calculate_arbitrage
+    let updatingBets = false;
+
+    // ── DOM refs ──
+    const $odd1   = document.getElementById('odd1');
+    const $odd2   = document.getElementById('odd2');
+    const $odd3   = document.getElementById('odd3');
+    const $bet1   = document.getElementById('bet1');
+    const $bet2   = document.getElementById('bet2');
+    const $bet3   = document.getElementById('bet3');
+    const $profit1 = document.getElementById('profit1');
+    const $profit2 = document.getElementById('profit2');
+    const $profit3 = document.getElementById('profit3');
+    const $stake  = document.getElementById('stake');
+    const $lay    = document.getElementById('lay');
+    const $back   = document.getElementById('back');
+    const $eurRate = document.getElementById('eurRate');
+    const $result  = document.getElementById('resultContainer');
+
+    // ── Fetch EUR/USD once ──
+    async function fetchRate() {
+        try {
+            const resp = await fetch(
+                'https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/eur.json'
+            );
+            const data = await resp.json();
+            eurUsd = data.eur.usd;
+            $eurRate.textContent = eurUsd.toFixed(4);
+        } catch {
+            eurUsd = 1.08; // fallback
+            $eurRate.textContent = `${eurUsd.toFixed(4)} (fallback)`;
+        }
+        // Trigger calculation in case odds/stake were filled before rate loaded
+        calculateArbitrage();
+    }
+    fetchRate();
+
+    // ── Helpers ──
+    function val(el) {
+        const v = el.value.trim();
+        return v === '' ? null : v;
+    }
+
+    function tryFloat(s) {
+        if (s === null || s === undefined || s === '') return null;
+        const n = parseFloat(s);
+        return isNaN(n) ? null : n;
+    }
+
+    function getNormalizedOdds(o1, o2, o3) {
+        // Returns array of [oddVal|null, oddVal|null, oddVal|null]
+        // Odds < 1 are treated as share prices → inverted to 1/odd
+        return [o1, o2, o3].map(o => {
+            const v = tryFloat(o);
+            if (v === null || v === 0) return null;
+            return v < 1 ? 1 / v : v;
+        });
+    }
+
+    function calculateProfit(odds) {
+        const validOdds = odds.filter(o => o !== null);
+        if (validOdds.length < 2) return null;
+        try {
+            const inverseSum = validOdds.reduce((s, o) => s + 1 / o, 0);
+            return 100 * (1 - inverseSum);
+        } catch {
+            return null;
+        }
+    }
+
+    function calculateStakes(stakeStr, odds) {
+        const totalStake = tryFloat(stakeStr);
+        if (totalStake === null || totalStake === 0) return null;
+        try {
+            const denom = odds.reduce((s, o) => s + (o !== null ? 1 / o : 0), 0);
+            if (denom === 0) return null;
+            return odds.map(o => o !== null ? (totalStake * (1 / o)) / denom : null);
+        } catch {
+            return null;
+        }
+    }
+
+    function formatProfit(profitEur, isShareBet, hasMixed, profitUsdOriginal) {
+        if (profitEur === null || profitEur === undefined) return '';
+        if (hasMixed) {
+            if (isShareBet && profitUsdOriginal !== null && profitUsdOriginal !== undefined) {
+                return `€${profitEur.toFixed(2)} ($${profitUsdOriginal.toFixed(2)})`;
+            } else {
+                const profitUsd = profitEur * eurUsd;
+                return `€${profitEur.toFixed(2)} ($${profitUsd.toFixed(2)})`;
+            }
+        } else {
+            return isShareBet ? `$${profitEur.toFixed(2)}` : `€${profitEur.toFixed(2)}`;
+        }
+    }
+
+    // ── Main calculation ──
+    function calculateArbitrage() {
+        if (eurUsd === null) return;
+
+        let odd1 = val($odd1);
+        let odd2 = val($odd2);
+        let odd3 = val($odd3);
+        const stakeStr = val($stake);
+
+        // Convert odd3 if Lay is checked
+        if ($lay.checked && odd3) {
+            const odd3f = tryFloat(odd3);
+            if (odd3f !== null && odd3f > 1) {
+                const backOdd = 1 + (1 - commission) / (odd3f - 1);
+                $back.value = backOdd.toFixed(2);
+                odd3 = backOdd.toString();
+            } else {
+                $back.value = 'Invalid';
+            }
+        } else {
+            $back.value = '';
+        }
+
+        const odds = getNormalizedOdds(odd1, odd2, odd3);
+        const validCount = odds.filter(o => o !== null).length;
+
+        if (validCount < 2) {
+            clearResults();
+            return;
+        }
+
+        // Profit %
+        const profitPct = calculateProfit(odds);
+        if (profitPct !== null) {
+            showResult(profitPct.toFixed(2) + '%');
+        }
+
+        // Stakes
+        const stakes = calculateStakes(stakeStr, odds);
+        if (!stakes) {
+            clearBetsAndProfits();
+            return;
+        }
+
+        const totalStake = tryFloat(stakeStr);
+        const oddRaw = [odd1, odd2, odd3];
+        const isShare = oddRaw.map(o => {
+            const v = tryFloat(o);
+            return v !== null && v < 1;
+        });
+        const hasAnyShare = isShare.some(x => x);
+        const allShare = isShare.every((x, i) => oddRaw[i] === null || x);
+        const hasMixed = hasAnyShare && !allShare;
+
+        let finalStakes = [...stakes];
+
+        if (hasMixed) {
+            // Find a non-share bet to use as EUR reference
+            let eurProfitPerOutcome = null;
+            for (let i = 0; i < 3; i++) {
+                if (!isShare[i] && stakes[i] !== null) {
+                    eurProfitPerOutcome = odds[i] * stakes[i] - totalStake;
+                    break;
+                }
+            }
+
+            if (eurProfitPerOutcome !== null) {
+                const usdProfitTarget = eurProfitPerOutcome * eurUsd;
+                finalStakes = odds.map((odd, i) => {
+                    if (odd === null || stakes[i] === null) return null;
+                    if (isShare[i]) {
+                        return (usdProfitTarget + totalStake) / odd;
+                    }
+                    return stakes[i];
+                });
+            }
+        }
+
+        // Update bet fields
+        updatingBets = true;
+        for (let i = 0; i < 3; i++) {
+            const betEl = [,$bet1, $bet2, $bet3][i + 1];
+            if (finalStakes[i] !== null) {
+                const rawOdd = tryFloat(oddRaw[i]);
+                if (rawOdd !== null && rawOdd < 1) {
+                    // Share bet: display number of shares = payout = stake * odd_normalized
+                    // which equals finalStakes[i] * odds[i] (since odds[i] = 1/rawOdd)
+                    // But actually the "shares" value is the amount to buy:
+                    // In the share context, you buy N shares at price rawOdd each,
+                    // payout per share = $1 if correct. So N shares = totalStake / rawOdd (approximately)
+                    // The Python code does: stake + usd_profit_target for mixed, or stake * odds[i] in share-only
+                    if (hasMixed) {
+                        // For mixed: payout = odds[i] * finalStakes[i]
+                        const shares = odds[i] * finalStakes[i];
+                        betEl.value = shares.toFixed(2) + ' shares';
+                    } else {
+                        // All-share: payout = odds[i] * finalStakes[i]
+                        const shares = odds[i] * finalStakes[i];
+                        betEl.value = shares.toFixed(2) + ' shares';
+                    }
+                } else {
+                    betEl.value = finalStakes[i].toFixed(2);
+                }
+            } else {
+                betEl.value = '';
+            }
+        }
+        updatingBets = false;
+
+        // Calculate profits
+        let profit = [null, null, null];
+        for (let i = 0; i < 3; i++) {
+            if (finalStakes[i] !== null) {
+                profit[i] = odds[i] * finalStakes[i] - totalStake;
+            }
+        }
+
+        // Store USD originals for share bets
+        const profitUsdOrig = profit.map((p, i) => (p !== null && isShare[i]) ? p : null);
+
+        // Convert share bet profits from USD to EUR for display in mixed mode
+        if (hasMixed) {
+            for (let i = 0; i < 3; i++) {
+                if (profit[i] !== null && isShare[i]) {
+                    profit[i] = profit[i] / eurUsd;
+                }
+            }
+        }
+
+        // Display profits
+        const profitEls = [$profit1, $profit2, $profit3];
+        for (let i = 0; i < 3; i++) {
+            if (finalStakes[i] !== null) {
+                profitEls[i].value = formatProfit(
+                    profit[i], isShare[i], hasMixed,
+                    isShare[i] ? profitUsdOrig[i] : null
+                );
+            } else {
+                profitEls[i].value = '';
+            }
+        }
+    }
+
+    // ── Recalculate from manual bet edit ──
+    function recalculateFromBet(betIndex) {
+        if (eurUsd === null) return;
+
+        const betEls = [$bet1, $bet2, $bet3];
+        let betValueStr = val(betEls[betIndex]);
+        if (!betValueStr) return;
+
+        // Extract numeric value (handle "shares" suffix)
+        betValueStr = betValueStr.replace(/\s*shares\s*/i, '').trim();
+        let changedStake = tryFloat(betValueStr);
+        if (changedStake === null) return;
+
+        let odd1 = val($odd1);
+        let odd2 = val($odd2);
+        let odd3 = val($odd3);
+
+        const filledOdds = [odd1, odd2, odd3].filter(o => o !== null).length;
+        if (filledOdds < 2) return;
+
+        // Convert odd3 if lay is checked
+        if ($lay.checked && odd3) {
+            const odd3f = tryFloat(odd3);
+            if (odd3f !== null && odd3f > 1) {
+                const backOdd = 1 + (1 - commission) / (odd3f - 1);
+                odd3 = backOdd.toString();
+            } else {
+                return;
+            }
+        }
+
+        const odds = getNormalizedOdds(odd1, odd2, odd3);
+        const changedOdd = odds[betIndex];
+        if (changedOdd === null) return;
+
+        const oddRaw = [odd1, odd2, odd3];
+        const isShare = oddRaw.map(o => {
+            const v = tryFloat(o);
+            return v !== null && v < 1;
+        });
+        const hasAnyShare = isShare.some(x => x);
+        const allShare = isShare.every((x, i) => oddRaw[i] === null || x);
+        const hasMixed = hasAnyShare && !allShare;
+
+        // If the changed bet is a share bet, the user entered share count.
+        // Actual monetary stake = shares * share_price = changedStake (shares) * rawOdd
+        // But in our model: payout = odds[i] * stake_i, and payout = shares (since 1 share = $1 payout)
+        // So shares = odds[i] * stake_i → stake_i = shares / odds[i]
+        if (isShare[betIndex]) {
+            // User entered number of shares; convert to stake
+            changedStake = changedStake / odds[betIndex];
+        }
+
+        // The payout for the changed outcome = odds[betIndex] * changedStake
+        const targetPayout = changedOdd * changedStake;
+
+        // For equal-profit arbitrage, all outcomes must produce the same payout.
+        // payout = odds[i] * stake_i = targetPayout for all i
+        // So stake_i = targetPayout / odds[i]
+        let newStakes = odds.map(o => o !== null ? targetPayout / o : null);
+
+        if (hasMixed) {
+            // In mixed mode, share bets pay out in USD, regular bets in EUR.
+            // We need equal *real* profit across outcomes.
+            // For the changed bet:
+            //   If regular: EUR profit = targetPayout - totalStake
+            //   If share:   USD profit = targetPayout - totalStake → EUR profit = (targetPayout - totalStake) / eurUsd
+            //
+            // We need to find totalStake and individual stakes such that all outcomes
+            // yield the same EUR profit.
+            //
+            // For a regular outcome i: profit_EUR = odds[i] * stake_i - totalStake
+            // For a share outcome i:   profit_EUR = (odds[i] * stake_i - totalStake) / eurUsd
+            //
+            // Let P = target EUR profit, T = totalStake
+            // Regular: stake_i = (P + T) / odds[i]
+            // Share:   stake_i = (P * eurUsd + T) / odds[i]
+            //
+            // T = sum of all stake_i
+            //
+            // From the changed bet we know stake_changedBet = changedStake
+            // If changed is regular: P + T = odds[betIndex] * changedStake → P = odds[betIndex] * changedStake - T
+            // If changed is share:   P * eurUsd + T = odds[betIndex] * changedStake
+
+            // Let's define R = sum(1/odds[i]) for regular outcomes, S = sum(1/odds[i]) for share outcomes
+            let R = 0, S = 0;
+            for (let i = 0; i < 3; i++) {
+                if (odds[i] === null) continue;
+                if (isShare[i]) S += 1 / odds[i];
+                else R += 1 / odds[i];
+            }
+
+            let P, T;
+            if (!isShare[betIndex]) {
+                // Changed is regular: odds[betIndex] * changedStake = P + T
+                // T = (P + T) * R + (P * eurUsd + T) * S
+                // T = P*R + T*R + P*eurUsd*S + T*S
+                // T(1 - R - S) = P*(R + eurUsd*S)
+                // P + T = targetPayout
+                // T = P * (R + eurUsd*S) / (1 - R - S)   ... but 1-R-S could be problematic
+                // Better: substitute P = targetPayout - T
+                // T = (targetPayout - T)*R + T*R + (targetPayout - T)*eurUsd*S + T*S
+                // T = targetPayout*R - T*R + T*R + targetPayout*eurUsd*S - T*eurUsd*S + T*S
+                // T = targetPayout*R + targetPayout*eurUsd*S - T*eurUsd*S + T*S
+                // T + T*eurUsd*S - T*S = targetPayout*(R + eurUsd*S)
+                // T * (1 + eurUsd*S - S) = targetPayout * (R + eurUsd*S)
+                // T = targetPayout * (R + eurUsd*S) / (1 + eurUsd*S - S)
+                T = targetPayout * (R + eurUsd * S) / (1 + eurUsd * S - S);
+                P = targetPayout - T;
+            } else {
+                // Changed is share: odds[betIndex] * changedStake = P * eurUsd + T
+                // Let Q = targetPayout = P * eurUsd + T → T = Q - P * eurUsd
+                // T = sum of stakes = (P + T) * R + (P * eurUsd + T) * S = (P+T)*R + Q*S
+                // Q - P*eurUsd = (P + Q - P*eurUsd)*R + Q*S
+                // Q - P*eurUsd = P*R + Q*R - P*eurUsd*R + Q*S
+                // Q(1 - R - S) = P*eurUsd - P*R + P*eurUsd*R
+                // Q(1 - R - S) = P*(eurUsd - R + eurUsd*R)
+                // Q(1 - R - S) = P*(eurUsd*(1 + R) - R)
+                // P = Q*(1 - R - S) / (eurUsd*(1+R) - R)
+                P = targetPayout * (1 - R - S) / (eurUsd * (1 + R) - R);
+                T = targetPayout - P * eurUsd;
+            }
+
+            newStakes = odds.map((o, i) => {
+                if (o === null) return null;
+                if (isShare[i]) return (P * eurUsd + T) / o;
+                return (P + T) / o;
+            });
+        }
+
+        // New total stake
+        const newTotalStake = newStakes.reduce((s, v) => s + (v !== null ? v : 0), 0);
+
+        // Update stake field
+        $stake.value = newTotalStake.toFixed(2);
+
+        // Update bet fields
+        updatingBets = true;
+        for (let i = 0; i < 3; i++) {
+            if (i === betIndex) continue; // don't overwrite the field user is editing
+            const betEl = betEls[i];
+            if (newStakes[i] !== null) {
+                const rawOdd = tryFloat(oddRaw[i]);
+                if (rawOdd !== null && rawOdd < 1) {
+                    const shares = odds[i] * newStakes[i];
+                    betEl.value = shares.toFixed(2) + ' shares';
+                } else {
+                    betEl.value = newStakes[i].toFixed(2);
+                }
+            } else {
+                betEl.value = '';
+            }
+        }
+        updatingBets = false;
+
+        // Calculate profits
+        let profit = [null, null, null];
+        for (let i = 0; i < 3; i++) {
+            if (newStakes[i] !== null) {
+                profit[i] = odds[i] * newStakes[i] - newTotalStake;
+            }
+        }
+
+        const profitUsdOrig = profit.map((p, i) => (p !== null && isShare[i]) ? p : null);
+
+        if (hasMixed) {
+            for (let i = 0; i < 3; i++) {
+                if (profit[i] !== null && isShare[i]) {
+                    profit[i] = profit[i] / eurUsd;
+                }
+            }
+        }
+
+        const profitEls = [$profit1, $profit2, $profit3];
+        for (let i = 0; i < 3; i++) {
+            if (newStakes[i] !== null) {
+                profitEls[i].value = formatProfit(
+                    profit[i], isShare[i], hasMixed,
+                    isShare[i] ? profitUsdOrig[i] : null
+                );
+            } else {
+                profitEls[i].value = '';
+            }
+        }
+
+        // Profit %
+        const profitPct = calculateProfit(odds);
+        if (profitPct !== null) {
+            showResult(profitPct.toFixed(2) + '%');
+        }
+    }
+
+    // ── Display helpers ──
+    function showResult(text) {
+        const numericVal = parseFloat(text.replace('%', ''));
+        let color;
+        if (numericVal > 0) color = '#90EE90';
+        else if (numericVal < 0) color = '#FFB6C6';
+        else color = '#D3D3D3';
+
+        $result.innerHTML = `<div class="result-bar" style="background-color:${color}">${text}</div>`;
+    }
+
+    function clearResults() {
+        $result.innerHTML = '';
+        clearBetsAndProfits();
+    }
+
+    function clearBetsAndProfits() {
+        updatingBets = true;
+        $bet1.value = '';
+        $bet2.value = '';
+        $bet3.value = '';
+        updatingBets = false;
+        $profit1.value = '';
+        $profit2.value = '';
+        $profit3.value = '';
+    }
+
+    // ── Event wiring ──
+    // Odds and stake → recalculate
+    $odd1.addEventListener('input', calculateArbitrage);
+    $odd2.addEventListener('input', calculateArbitrage);
+    $odd3.addEventListener('input', calculateArbitrage);
+    $stake.addEventListener('input', calculateArbitrage);
+    $lay.addEventListener('change', calculateArbitrage);
+
+    // Bet fields → recalculate from that bet (only on explicit user edits)
+    $bet1.addEventListener('input', () => { if (!updatingBets) recalculateFromBet(0); });
+    $bet2.addEventListener('input', () => { if (!updatingBets) recalculateFromBet(1); });
+    $bet3.addEventListener('input', () => { if (!updatingBets) recalculateFromBet(2); });
+</script>
+
+</body>
+</html>
