@@ -223,15 +223,11 @@
         }
     }
 
-    function formatProfit(profitEur, isShareBet, hasMixed, profitUsdOriginal) {
+    function formatProfit(profitEur, isShareBet, hasMixed) {
         if (profitEur === null || profitEur === undefined) return '';
         if (hasMixed) {
-            if (isShareBet && profitUsdOriginal !== null && profitUsdOriginal !== undefined) {
-                return `€${profitEur.toFixed(2)} ($${profitUsdOriginal.toFixed(2)})`;
-            } else {
-                const profitUsd = profitEur * eurUsd;
-                return `€${profitEur.toFixed(2)} ($${profitUsd.toFixed(2)})`;
-            }
+            const profitUsd = profitEur * eurUsd;
+            return `€${profitEur.toFixed(2)} ($${profitUsd.toFixed(2)})`;
         } else {
             return isShareBet ? `$${profitEur.toFixed(2)}` : `€${profitEur.toFixed(2)}`;
         }
@@ -293,28 +289,6 @@
 
         let finalStakes = [...stakes];
 
-        if (hasMixed) {
-            // Find a non-share bet to use as EUR reference
-            let eurProfitPerOutcome = null;
-            for (let i = 0; i < 3; i++) {
-                if (!isShare[i] && stakes[i] !== null) {
-                    eurProfitPerOutcome = odds[i] * stakes[i] - totalStake;
-                    break;
-                }
-            }
-
-            if (eurProfitPerOutcome !== null) {
-                const usdProfitTarget = eurProfitPerOutcome * eurUsd;
-                finalStakes = odds.map((odd, i) => {
-                    if (odd === null || stakes[i] === null) return null;
-                    if (isShare[i]) {
-                        return (usdProfitTarget + totalStake) / odd;
-                    }
-                    return stakes[i];
-                });
-            }
-        }
-
         // Update bet fields
         updatingBets = true;
         for (let i = 0; i < 3; i++) {
@@ -322,21 +296,12 @@
             if (finalStakes[i] !== null) {
                 const rawOdd = tryFloat(oddRaw[i]);
                 if (rawOdd !== null && rawOdd < 1) {
-                    // Share bet: display number of shares = payout = stake * odd_normalized
-                    // which equals finalStakes[i] * odds[i] (since odds[i] = 1/rawOdd)
-                    // But actually the "shares" value is the amount to buy:
-                    // In the share context, you buy N shares at price rawOdd each,
-                    // payout per share = $1 if correct. So N shares = totalStake / rawOdd (approximately)
-                    // The Python code does: stake + usd_profit_target for mixed, or stake * odds[i] in share-only
-                    if (hasMixed) {
-                        // For mixed: payout = odds[i] * finalStakes[i]
-                        const shares = odds[i] * finalStakes[i];
-                        betEl.value = shares.toFixed(2) + ' shares';
-                    } else {
-                        // All-share: payout = odds[i] * finalStakes[i]
-                        const shares = odds[i] * finalStakes[i];
-                        betEl.value = shares.toFixed(2) + ' shares';
-                    }
+                    // Share bet: finalStakes[i] is EUR allocation in mixed mode, USD in all-share mode
+                    // Shares = EUR_alloc * eurUsd / sharePrice = EUR_alloc * eurUsd * odds[i]
+                    const shares = hasMixed
+                        ? odds[i] * finalStakes[i] * eurUsd
+                        : odds[i] * finalStakes[i];
+                    betEl.value = shares.toFixed(2) + ' shares';
                 } else {
                     betEl.value = finalStakes[i].toFixed(2);
                 }
@@ -346,7 +311,9 @@
         }
         updatingBets = false;
 
-        // Calculate profits
+        // Calculate profits — all in EUR for mixed mode, native currency for pure mode
+        // In mixed mode, finalStakes[i] is the EUR allocation; EUR payout = odds[i] * finalStakes[i]
+        // (the EUR→USD→EUR roundtrip for shares cancels out)
         let profit = [null, null, null];
         for (let i = 0; i < 3; i++) {
             if (finalStakes[i] !== null) {
@@ -354,26 +321,11 @@
             }
         }
 
-        // Store USD originals for share bets
-        const profitUsdOrig = profit.map((p, i) => (p !== null && isShare[i]) ? p : null);
-
-        // Convert share bet profits from USD to EUR for display in mixed mode
-        if (hasMixed) {
-            for (let i = 0; i < 3; i++) {
-                if (profit[i] !== null && isShare[i]) {
-                    profit[i] = profit[i] / eurUsd;
-                }
-            }
-        }
-
         // Display profits
         const profitEls = [$profit1, $profit2, $profit3];
         for (let i = 0; i < 3; i++) {
             if (finalStakes[i] !== null) {
-                profitEls[i].value = formatProfit(
-                    profit[i], isShare[i], hasMixed,
-                    isShare[i] ? profitUsdOrig[i] : null
-                );
+                profitEls[i].value = formatProfit(profit[i], isShare[i], hasMixed);
             } else {
                 profitEls[i].value = '';
             }
@@ -429,8 +381,12 @@
         // But in our model: payout = odds[i] * stake_i, and payout = shares (since 1 share = $1 payout)
         // So shares = odds[i] * stake_i → stake_i = shares / odds[i]
         if (isShare[betIndex]) {
-            // User entered number of shares; convert to stake
-            changedStake = changedStake / odds[betIndex];
+            // User entered number of shares; convert to EUR allocation (mixed) or USD allocation (pure)
+            // Mixed: shares = EUR_alloc * eurUsd * odds[i], so EUR_alloc = shares / (eurUsd * odds[i])
+            // Pure:  shares = USD_alloc * odds[i], so USD_alloc = shares / odds[i]
+            changedStake = hasMixed
+                ? changedStake / (eurUsd * odds[betIndex])
+                : changedStake / odds[betIndex];
         }
 
         // The payout for the changed outcome = odds[betIndex] * changedStake
@@ -441,74 +397,9 @@
         // So stake_i = targetPayout / odds[i]
         let newStakes = odds.map(o => o !== null ? targetPayout / o : null);
 
-        if (hasMixed) {
-            // In mixed mode, share bets pay out in USD, regular bets in EUR.
-            // We need equal *real* profit across outcomes.
-            // For the changed bet:
-            //   If regular: EUR profit = targetPayout - totalStake
-            //   If share:   USD profit = targetPayout - totalStake → EUR profit = (targetPayout - totalStake) / eurUsd
-            //
-            // We need to find totalStake and individual stakes such that all outcomes
-            // yield the same EUR profit.
-            //
-            // For a regular outcome i: profit_EUR = odds[i] * stake_i - totalStake
-            // For a share outcome i:   profit_EUR = (odds[i] * stake_i - totalStake) / eurUsd
-            //
-            // Let P = target EUR profit, T = totalStake
-            // Regular: stake_i = (P + T) / odds[i]
-            // Share:   stake_i = (P * eurUsd + T) / odds[i]
-            //
-            // T = sum of all stake_i
-            //
-            // From the changed bet we know stake_changedBet = changedStake
-            // If changed is regular: P + T = odds[betIndex] * changedStake → P = odds[betIndex] * changedStake - T
-            // If changed is share:   P * eurUsd + T = odds[betIndex] * changedStake
-
-            // Let's define R = sum(1/odds[i]) for regular outcomes, S = sum(1/odds[i]) for share outcomes
-            let R = 0, S = 0;
-            for (let i = 0; i < 3; i++) {
-                if (odds[i] === null) continue;
-                if (isShare[i]) S += 1 / odds[i];
-                else R += 1 / odds[i];
-            }
-
-            let P, T;
-            if (!isShare[betIndex]) {
-                // Changed is regular: odds[betIndex] * changedStake = P + T
-                // T = (P + T) * R + (P * eurUsd + T) * S
-                // T = P*R + T*R + P*eurUsd*S + T*S
-                // T(1 - R - S) = P*(R + eurUsd*S)
-                // P + T = targetPayout
-                // T = P * (R + eurUsd*S) / (1 - R - S)   ... but 1-R-S could be problematic
-                // Better: substitute P = targetPayout - T
-                // T = (targetPayout - T)*R + T*R + (targetPayout - T)*eurUsd*S + T*S
-                // T = targetPayout*R - T*R + T*R + targetPayout*eurUsd*S - T*eurUsd*S + T*S
-                // T = targetPayout*R + targetPayout*eurUsd*S - T*eurUsd*S + T*S
-                // T + T*eurUsd*S - T*S = targetPayout*(R + eurUsd*S)
-                // T * (1 + eurUsd*S - S) = targetPayout * (R + eurUsd*S)
-                // T = targetPayout * (R + eurUsd*S) / (1 + eurUsd*S - S)
-                T = targetPayout * (R + eurUsd * S) / (1 + eurUsd * S - S);
-                P = targetPayout - T;
-            } else {
-                // Changed is share: odds[betIndex] * changedStake = P * eurUsd + T
-                // Let Q = targetPayout = P * eurUsd + T → T = Q - P * eurUsd
-                // T = sum of stakes = (P + T) * R + (P * eurUsd + T) * S = (P+T)*R + Q*S
-                // Q - P*eurUsd = (P + Q - P*eurUsd)*R + Q*S
-                // Q - P*eurUsd = P*R + Q*R - P*eurUsd*R + Q*S
-                // Q(1 - R - S) = P*eurUsd - P*R + P*eurUsd*R
-                // Q(1 - R - S) = P*(eurUsd - R + eurUsd*R)
-                // Q(1 - R - S) = P*(eurUsd*(1 + R) - R)
-                // P = Q*(1 - R - S) / (eurUsd*(1+R) - R)
-                P = targetPayout * (1 - R - S) / (eurUsd * (1 + R) - R);
-                T = targetPayout - P * eurUsd;
-            }
-
-            newStakes = odds.map((o, i) => {
-                if (o === null) return null;
-                if (isShare[i]) return (P * eurUsd + T) / o;
-                return (P + T) / o;
-            });
-        }
+        // In mixed mode, the corrected model makes EUR payout = odds[i] * stake_i
+        // for BOTH share and regular bets (EUR→USD→EUR roundtrip cancels).
+        // So the equal-payout formula (newStakes above) is already correct.
 
         // New total stake
         const newTotalStake = newStakes.reduce((s, v) => s + (v !== null ? v : 0), 0);
@@ -524,7 +415,9 @@
             if (newStakes[i] !== null) {
                 const rawOdd = tryFloat(oddRaw[i]);
                 if (rawOdd !== null && rawOdd < 1) {
-                    const shares = odds[i] * newStakes[i];
+                    const shares = hasMixed
+                        ? odds[i] * newStakes[i] * eurUsd
+                        : odds[i] * newStakes[i];
                     betEl.value = shares.toFixed(2) + ' shares';
                 } else {
                     betEl.value = newStakes[i].toFixed(2);
@@ -535,7 +428,7 @@
         }
         updatingBets = false;
 
-        // Calculate profits
+        // Calculate profits — all in EUR for mixed mode
         let profit = [null, null, null];
         for (let i = 0; i < 3; i++) {
             if (newStakes[i] !== null) {
@@ -543,23 +436,10 @@
             }
         }
 
-        const profitUsdOrig = profit.map((p, i) => (p !== null && isShare[i]) ? p : null);
-
-        if (hasMixed) {
-            for (let i = 0; i < 3; i++) {
-                if (profit[i] !== null && isShare[i]) {
-                    profit[i] = profit[i] / eurUsd;
-                }
-            }
-        }
-
         const profitEls = [$profit1, $profit2, $profit3];
         for (let i = 0; i < 3; i++) {
             if (newStakes[i] !== null) {
-                profitEls[i].value = formatProfit(
-                    profit[i], isShare[i], hasMixed,
-                    isShare[i] ? profitUsdOrig[i] : null
-                );
+                profitEls[i].value = formatProfit(profit[i], isShare[i], hasMixed);
             } else {
                 profitEls[i].value = '';
             }
